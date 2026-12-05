@@ -363,7 +363,47 @@ pub async fn run_cli() -> Result<()> {
 pub async fn run_cli_with_compute_drivers(compute_drivers: ComputeDriverRegistry) -> Result<()> {
     let matches = command().get_matches();
     let cli = Cli::from_arg_matches(&matches).expect("clap validated args");
+    run_cli_matches(cli, matches, compute_drivers).await
+}
 
+/// Run the gateway inside another process: `args` are the gateway's own
+/// arguments (without the program name), and `shutdown` stops it. The embedding
+/// process owns tracing, so the gateway installs no global subscriber; its
+/// events go to whatever subscriber that process has.
+pub async fn run_embedded<I, T>(
+    args: I,
+    compute_drivers: ComputeDriverRegistry,
+    shutdown: crate::ShutdownFuture,
+) -> Result<()>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let matches = command()
+        .try_get_matches_from(
+            std::iter::once(OsString::from("openshell-gateway"))
+                .chain(args.into_iter().map(Into::into)),
+        )
+        .map_err(|error| miette::miette!("{error}"))?;
+    let cli = Cli::from_arg_matches(&matches).map_err(|error| miette::miette!("{error}"))?;
+    if cli.command.is_some() {
+        return Err(miette::miette!("an embedded gateway runs the server only"));
+    }
+    Box::pin(run_from_args_with(
+        cli.run,
+        matches,
+        compute_drivers,
+        Some(shutdown),
+        false,
+    ))
+    .await
+}
+
+async fn run_cli_matches(
+    cli: Cli,
+    matches: ArgMatches,
+    compute_drivers: ComputeDriverRegistry,
+) -> Result<()> {
     match cli.command {
         Some(Commands::GenerateCerts(args)) => certgen::run(args).await,
         Some(Commands::Config(args)) => match args.command {
@@ -376,7 +416,16 @@ pub async fn run_cli_with_compute_drivers(compute_drivers: ComputeDriverRegistry
                 Ok(())
             }
         },
-        None => Box::pin(run_from_args(cli.run, matches, compute_drivers)).await,
+        None => {
+            Box::pin(run_from_args_with(
+                cli.run,
+                matches,
+                compute_drivers,
+                None,
+                true,
+            ))
+            .await
+        }
     }
 }
 
@@ -873,10 +922,12 @@ fn validate_user_auth(config: &openshell_core::Config) -> Result<()> {
     Ok(())
 }
 
-async fn run_from_args(
+async fn run_from_args_with(
     mut args: RunArgs,
     matches: ArgMatches,
     compute_drivers: ComputeDriverRegistry,
+    shutdown: Option<crate::ShutdownFuture>,
+    install_tracing: bool,
 ) -> Result<()> {
     let prepared = prepare_server_config_with_drivers(&mut args, &matches, &compute_drivers)?;
     validate_user_auth(&prepared.config)?;
@@ -916,16 +967,22 @@ async fn run_from_args(
     );
     let (otlp_export, otlp_error) =
         crate::otel_tracing::OtlpExport::start(otlp_config, gateway_resource);
-    let (tracing_handle, driver_otlp_error) = crate::tracing_setup::install(
-        &EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| EnvFilter::new(&prepared.config.log_level))
-            .to_string(),
-        &tracing_log_bus,
-        ocsf_log.as_ref(),
-        otlp_export.as_ref(),
-        compute_driver_tracing,
-        gateway_resource,
-    );
+    // An embedded gateway leaves the process's subscriber to its host.
+    let (tracing_handle, driver_otlp_error) = if install_tracing {
+        let (handle, error) = crate::tracing_setup::install(
+            &EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new(&prepared.config.log_level))
+                .to_string(),
+            &tracing_log_bus,
+            ocsf_log.as_ref(),
+            otlp_export.as_ref(),
+            compute_driver_tracing,
+            gateway_resource,
+        );
+        (Some(handle), error)
+    } else {
+        (None, None)
+    };
 
     if prepared.legacy_compute_driver_env_seen {
         warn!("OPENSHELL_DRIVERS is deprecated; migrate to OPENSHELL_COMPUTE_DRIVER");
@@ -1006,9 +1063,17 @@ async fn run_from_args(
 
     info!(bind = %prepared.config.bind_address, "Starting OpenShell server");
 
-    let result = Box::pin(run_server(prepared, tracing_log_bus, compute_drivers)).await;
+    let result = Box::pin(run_server(
+        prepared,
+        tracing_log_bus,
+        compute_drivers,
+        shutdown,
+    ))
+    .await;
 
-    tracing_handle.shutdown();
+    if let Some(handle) = tracing_handle {
+        handle.shutdown();
+    }
 
     if let Some(otlp) = otlp_export {
         otlp.shutdown().await;
@@ -1879,7 +1944,13 @@ mod tests {
                         .build()
                         .unwrap();
                     let error = runtime
-                        .block_on(super::run_from_args(args, matches, test_registry("test")))
+                        .block_on(super::run_from_args_with(
+                            args,
+                            matches,
+                            test_registry("test"),
+                            None,
+                            true,
+                        ))
                         .unwrap_err()
                         .to_string();
                     for expected in [
@@ -1895,6 +1966,62 @@ mod tests {
                     }
                 });
         }
+    }
+
+    #[test]
+    fn an_embedded_gateway_takes_its_own_arguments_and_runs_the_server_only() {
+        let home = tempfile::tempdir().unwrap();
+        let config_path = home.path().join("gateway.toml");
+        std::fs::write(&config_path, "[openshell]\nversion = 2\n").unwrap();
+        Environment::new()
+            .set("XDG_CONFIG_HOME", home.path().to_str().unwrap())
+            .set("XDG_STATE_HOME", home.path().to_str().unwrap())
+            .set("OPENSHELL_LOCAL_TLS_DIR", home.path().join("tls"))
+            .remove("OPENSHELL_GATEWAY_CONFIG")
+            .remove("OPENSHELL_DRIVERS")
+            .run(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let embedded = |args: Vec<&str>| {
+                    runtime
+                        .block_on(super::run_embedded(
+                            args,
+                            test_registry("test"),
+                            Box::pin(std::future::pending()),
+                        ))
+                        .unwrap_err()
+                        .to_string()
+                };
+                // The same startup checks as the standalone gateway, on these
+                // arguments rather than the process's.
+                let error = embedded(vec![
+                    "--config",
+                    config_path.to_str().unwrap(),
+                    "--disable-tls",
+                    "--db-url",
+                    "sqlite::memory:",
+                    "--compute-driver",
+                    "test",
+                ]);
+                assert!(
+                    error.contains("gateway has no user authentication configured"),
+                    "{error}"
+                );
+                let error = embedded(vec![
+                    "generate-certs",
+                    "--namespace",
+                    "n",
+                    "--server-secret-name",
+                    "s",
+                    "--client-secret-name",
+                    "c",
+                    "--jwt-secret-name",
+                    "j",
+                ]);
+                assert!(error.contains("runs the server only"), "{error}");
+            });
     }
 
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

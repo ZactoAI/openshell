@@ -312,6 +312,9 @@ use sandbox_watch::SandboxWatchBus;
 pub use tls::TlsAcceptor;
 use tracing_bus::TracingLogBus;
 
+/// What stops a gateway that runs inside another process.
+pub type ShutdownFuture = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
 pub(crate) struct ServerStartupConfig {
     pub config: Config,
     pub config_file: Option<config_file::ConfigFile>,
@@ -759,6 +762,7 @@ pub(crate) async fn run_server(
     startup: ServerStartupConfig,
     tracing_log_bus: TracingLogBus,
     compute_drivers: ComputeDriverRegistry,
+    shutdown: Option<ShutdownFuture>,
 ) -> Result<()> {
     let ServerStartupConfig {
         config,
@@ -842,7 +846,8 @@ pub(crate) async fn run_server(
         .map_err(|error| Error::config(format!("middleware registration failed: {error}")))?,
     );
 
-    let shutdown = shutdown_signal();
+    // An embedding process decides when the gateway stops; a standalone one stops on a signal.
+    let shutdown: ShutdownFuture = shutdown.unwrap_or_else(|| Box::pin(shutdown_signal()));
     tokio::pin!(shutdown);
     let mut health_listener = HealthListener::new(config.health_bind_address);
     let Some(store) = connect_store(
