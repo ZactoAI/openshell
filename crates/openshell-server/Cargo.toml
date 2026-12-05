@@ -102,6 +102,7 @@ async-trait = "0.1"
 url = { workspace = true }
 glob = { workspace = true }
 hex = "0.4"
+percent-encoding = "2"
 russh = "0.65.0"
 rand = { workspace = true }
 rand-ssh = { package = "rand", version = "0.10" }

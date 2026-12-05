@@ -366,10 +366,12 @@ pub async fn run_cli_with_compute_drivers(compute_drivers: ComputeDriverRegistry
     run_cli_matches(cli, matches, compute_drivers).await
 }
 
-/// Run the gateway inside another process: `args` are the gateway's own
-/// arguments (without the program name), and `shutdown` stops it. The embedding
-/// process owns tracing, so the gateway installs no global subscriber; its
-/// events go to whatever subscriber that process has.
+/// Run the gateway inside another process.
+///
+/// `args` are the gateway's own arguments (without the program name), and
+/// `shutdown` stops it. The embedding process owns tracing, so the gateway
+/// installs no global subscriber; its events go to whatever subscriber that
+/// process has.
 pub async fn run_embedded<I, T>(
     args: I,
     compute_drivers: ComputeDriverRegistry,
@@ -537,18 +539,21 @@ fn prepare_server_config_with_drivers(
 
     let has_client_ca = args.tls_client_ca.is_some();
     let mtls_auth_enabled = resolve_mtls_auth_enabled(args, matches, file.as_ref());
+    let trusted_proxies = trusted_proxies(file.as_ref());
+    let proxied = !trusted_proxies.is_empty();
+    validate_trusted_proxies(proxied, has_client_ca)?;
 
-    if args.disable_tls && has_client_ca {
+    if args.disable_tls && has_client_ca && !proxied {
         return Err(miette::miette!(
             "--disable-tls and --tls-client-ca are mutually exclusive. Client certificate verification requires that TLS be enabled."
         ));
     }
-    if args.enable_operator_auth && (args.disable_tls || !has_client_ca) {
+    if args.enable_operator_auth && ((args.disable_tls && !proxied) || !has_client_ca) {
         return Err(miette::miette!(
             "operator authentication requires TLS and --tls-client-ca"
         ));
     }
-    if mtls_auth_enabled && args.disable_tls {
+    if mtls_auth_enabled && args.disable_tls && !proxied {
         return Err(miette::miette!(
             "mTLS user authentication requires TLS. Remove --disable-tls or disable --enable-mtls-auth."
         ));
@@ -616,6 +621,13 @@ fn prepare_server_config_with_drivers(
     }
     config.mtls_auth.enabled = mtls_auth_enabled;
     config.mtls_auth.operator_enabled = args.enable_operator_auth;
+    if proxied {
+        config.mtls_auth.trusted_proxies = trusted_proxies;
+        config
+            .mtls_auth
+            .forwarded_client_ca
+            .clone_from(&args.tls_client_ca);
+    }
 
     // Listener addresses for the health and metrics endpoints. The file may
     // pin a different interface than the main listener (e.g. health on
@@ -1406,17 +1418,19 @@ fn validate_preflight_semantics(
 
     let has_client_ca = args.tls_client_ca.is_some();
     let mtls_auth_enabled = resolve_mtls_auth_enabled(args, matches, Some(file));
-    if args.disable_tls && has_client_ca {
+    let proxied = !trusted_proxies(Some(file)).is_empty();
+    validate_trusted_proxies(proxied, has_client_ca)?;
+    if args.disable_tls && has_client_ca && !proxied {
         return Err(miette::miette!(
             "--disable-tls and --tls-client-ca are mutually exclusive"
         ));
     }
-    if args.enable_operator_auth && (args.disable_tls || !has_client_ca) {
+    if args.enable_operator_auth && ((args.disable_tls && !proxied) || !has_client_ca) {
         return Err(miette::miette!(
             "operator authentication requires TLS and --tls-client-ca"
         ));
     }
-    if mtls_auth_enabled && args.disable_tls {
+    if mtls_auth_enabled && args.disable_tls && !proxied {
         return Err(miette::miette!("mTLS user authentication requires TLS"));
     }
     if mtls_auth_enabled && !has_client_ca {
@@ -1842,6 +1856,25 @@ fn normalize_compute_driver_socket_args(args: &mut RunArgs) -> Result<()> {
     Ok(())
 }
 
+/// Proxies trusted to forward verified client certificates; see
+/// [`openshell_core::config::MtlsAuthConfig::trusted_proxies`].
+fn trusted_proxies(file: Option<&ConfigFile>) -> Vec<IpAddr> {
+    file.and_then(|f| f.openshell.gateway.mtls_auth.as_ref())
+        .map(|m| m.trusted_proxies.clone())
+        .unwrap_or_default()
+}
+
+/// The gateway verifies the certificates a trusted proxy forwards against
+/// `--tls-client-ca`, whether it listens with TLS or without.
+fn validate_trusted_proxies(proxied: bool, has_client_ca: bool) -> Result<()> {
+    if proxied && !has_client_ca {
+        return Err(miette::miette!(
+            "openshell.gateway.mtls_auth.trusted_proxies requires --tls-client-ca to verify the client certificates they forward"
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_mtls_auth_enabled(
     args: &RunArgs,
     matches: &ArgMatches,
@@ -1869,6 +1902,14 @@ mod tests {
     use openshell_core::config::ServiceHostnameFormat;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_trusted_proxy_requires_the_client_ca() {
+        use super::validate_trusted_proxies;
+        assert!(validate_trusted_proxies(true, true).is_ok());
+        assert!(validate_trusted_proxies(true, false).is_err());
+        assert!(validate_trusted_proxies(false, false).is_ok());
+    }
 
     #[test]
     fn user_auth_requires_a_mechanism_or_explicit_opt_in() {

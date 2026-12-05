@@ -607,6 +607,16 @@ pub struct MtlsAuthConfig {
     /// this setting is independent of the selected compute driver.
     #[serde(default)]
     pub enabled: bool,
+    /// Reverse proxies that terminate TLS in front of the gateway and pass
+    /// the client certificate they verified in `x-forwarded-client-cert`
+    /// (`Cert="<URL-encoded PEM>"`). The header is honored only on connections
+    /// from these addresses, and the gateway verifies the certificate against
+    /// `--tls-client-ca` again before using it.
+    #[serde(default)]
+    pub trusted_proxies: Vec<std::net::IpAddr>,
+    /// The client CA for forwarded certificates, from `--tls-client-ca`.
+    #[serde(skip)]
+    pub forwarded_client_ca: Option<PathBuf>,
 }
 
 /// Gateway user authentication settings.

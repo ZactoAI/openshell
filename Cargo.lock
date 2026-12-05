@@ -5156,6 +5156,7 @@ dependencies = [
  "openshell-supervisor-middleware-builtins",
  "opentelemetry",
  "opentelemetry_sdk",
+ "percent-encoding",
  "petname",
  "pin-project-lite",
  "prost",
