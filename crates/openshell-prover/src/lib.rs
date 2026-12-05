@@ -8,14 +8,51 @@
 //! paths.
 
 pub mod accepted_risks;
+#[cfg(feature = "solver")]
 pub mod containment;
 pub mod credentials;
 pub mod finding;
+#[cfg(feature = "solver")]
 pub mod model;
 pub mod policy;
+#[cfg(feature = "solver")]
 pub mod queries;
 pub mod registry;
 pub mod report;
+
+/// Without the solver, a model holds its inputs only and every query fails closed.
+#[cfg(not(feature = "solver"))]
+pub mod model {
+    use crate::{credentials::CredentialSet, policy::PolicyModel, registry::BinaryRegistry};
+
+    /// The inputs a solver would check.
+    pub struct ReachabilityModel {
+        pub policy: PolicyModel,
+        pub credentials: CredentialSet,
+        pub binary_registry: BinaryRegistry,
+    }
+
+    #[must_use]
+    pub fn build_model(
+        policy: PolicyModel,
+        credentials: CredentialSet,
+        binary_registry: BinaryRegistry,
+    ) -> ReachabilityModel {
+        ReachabilityModel { policy, credentials, binary_registry }
+    }
+}
+
+/// Without the solver, no query can conclude.
+#[cfg(not(feature = "solver"))]
+pub mod queries {
+    use crate::{finding::Finding, model::ReachabilityModel};
+
+    /// # Errors
+    /// Always: this build has no solver.
+    pub fn run_all_queries(_model: &ReachabilityModel) -> miette::Result<Vec<Finding>> {
+        Err(miette::miette!("openshell-prover was built without the Z3 solver"))
+    }
+}
 
 use std::path::Path;
 
@@ -83,7 +120,7 @@ pub fn prove(
 // Tests
 // ===========================================================================
 
-#[cfg(test)]
+#[cfg(all(test, feature = "solver"))]
 mod tests {
     use super::*;
     use std::path::PathBuf;

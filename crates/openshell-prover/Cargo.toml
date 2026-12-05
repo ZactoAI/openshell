@@ -11,11 +11,15 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-vendored-z3 = ["z3/vendored"]
-prebuilt-z3 = ["z3/gh-release"]
+default = ["solver"]
+## The Z3 reachability solver. Without it the policy types stay, and every
+## query fails closed: `run_all_queries` reports that no solver is built in.
+solver = ["dep:z3"]
+vendored-z3 = ["solver", "z3/vendored"]
+prebuilt-z3 = ["solver", "z3/gh-release"]
 
 [dependencies]
-z3 = { workspace = true }
+z3 = { workspace = true, optional = true }
 openshell-policy-schema = { path = "../openshell-policy-schema" }
 serde = { workspace = true }
 serde_yml = { workspace = true }
@@ -31,3 +35,11 @@ serde_json = { workspace = true }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "containment_api"
+required-features = ["solver"]
+
+[[test]]
+name = "runtime_parity"
+required-features = ["solver"]

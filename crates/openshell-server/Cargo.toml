@@ -20,7 +20,7 @@ openshell-gateway-interceptors = { path = "../openshell-gateway-interceptors" }
 openshell-ocsf = { path = "../openshell-ocsf" }
 openshell-otel = { path = "../openshell-otel" }
 openshell-policy = { path = "../openshell-policy" }
-openshell-prover = { path = "../openshell-prover" }
+openshell-prover = { path = "../openshell-prover", default-features = false }
 openshell-providers = { path = "../openshell-providers" }
 openshell-supervisor-middleware = { path = "../openshell-supervisor-middleware" }
 openshell-supervisor-control = { path = "../openshell-supervisor-control" }
@@ -114,13 +114,16 @@ arc-swap = "1"
 notify = "8"
 
 [features]
-default = ["telemetry"]
+default = ["telemetry", "policy-solver"]
+## Z3 analysis of agent policy proposals. Without it, a proposal's validation
+## is unavailable, so it is never auto-approved and cannot be reviewed.
+policy-solver = ["openshell-prover/solver"]
 ## Compile in anonymous telemetry emission (forwards to openshell-core/telemetry).
 ## On by default; build with `--no-default-features` for a telemetry-free gateway
 ## that contains no telemetry endpoint, HTTP client, or emission code.
 telemetry = ["openshell-core/telemetry"]
-vendored-z3 = ["openshell-prover/vendored-z3"]
-prebuilt-z3 = ["openshell-prover/prebuilt-z3"]
+vendored-z3 = ["policy-solver", "openshell-prover/vendored-z3"]
+prebuilt-z3 = ["policy-solver", "openshell-prover/prebuilt-z3"]
 test-support = ["openshell-credential-issuer/test-support"]
 
 [build-dependencies]
