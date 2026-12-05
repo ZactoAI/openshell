@@ -17,8 +17,8 @@ openshell-driver-db-credstore = { path = "../openshell-driver-db-credstore" }
 openshell-driver-kubernetes-secrets = { path = "../openshell-driver-kubernetes-secrets" }
 openshell-driver-vault = { path = "../openshell-driver-vault" }
 async-trait = "0.1"
-aws-config = { workspace = true }
-aws-sdk-sts = { workspace = true }
+aws-config = { workspace = true, optional = true }
+aws-sdk-sts = { workspace = true, optional = true }
 jsonwebtoken = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
@@ -35,6 +35,8 @@ tower = { workspace = true }
 tracing = { workspace = true }
 
 [features]
+default = ["aws-sts"]
+aws-sts = ["dep:aws-config", "dep:aws-sdk-sts"]
 test-support = []
 
 [dev-dependencies]

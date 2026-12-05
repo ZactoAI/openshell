@@ -444,6 +444,7 @@ async fn mint_google_service_account_jwt(
     .await
 }
 
+#[cfg(feature = "aws-sts")]
 async fn mint_aws_sts_assume_role(state: &MintRequest) -> Result<MintedCredential, RefreshFailure> {
     let role_arn = required_material(&state.material, "role_arn")?;
     let session_name = material_value(&state.material, &["session_name"])
@@ -561,6 +562,14 @@ async fn mint_aws_sts_assume_role(state: &MintRequest) -> Result<MintedCredentia
         refresh_token: None,
         additional_credentials: additional,
     })
+}
+
+#[cfg(not(feature = "aws-sts"))]
+async fn mint_aws_sts_assume_role(_: &MintRequest) -> Result<MintedCredential, RefreshFailure> {
+    Err(RefreshFailure::fix_configuration(
+        Status::failed_precondition("this gateway was built without AWS STS"),
+        "refresh_configuration_invalid",
+    ))
 }
 
 async fn request_token(
@@ -894,6 +903,7 @@ fn is_loopback_host(host: &str) -> bool {
 /// defaults cannot enable the override through request material. The configure
 /// boundary also rejects the `sts_endpoint_url` material key.
 #[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(not(feature = "aws-sts"), allow(dead_code))]
 fn test_sts_endpoint_override(state: &MintRequest) -> Option<String> {
     material_value(&state.material, &["sts_endpoint_url"]).filter(|endpoint| {
         reqwest::Url::parse(endpoint)
@@ -905,6 +915,7 @@ fn test_sts_endpoint_override(state: &MintRequest) -> Option<String> {
 
 #[cfg(not(any(test, feature = "test-support")))]
 #[allow(clippy::missing_const_for_fn)]
+#[cfg_attr(not(feature = "aws-sts"), allow(dead_code))]
 fn test_sts_endpoint_override(_state: &MintRequest) -> Option<String> {
     None
 }
@@ -1269,6 +1280,7 @@ mod tests {
         assert_eq!(max_expires, i64::MAX);
         assert!(max_expires >= now_ms);
     }
+    #[cfg(feature = "aws-sts")]
     #[tokio::test]
     async fn aws_sts_mint_writes_to_resolved_additional_output_keys() {
         let mock_server = MockServer::start().await;
@@ -1336,6 +1348,7 @@ mod tests {
         assert!(minted.expires_at_ms <= current_time_ms().saturating_add(3_600_000));
     }
 
+    #[cfg(feature = "aws-sts")]
     #[tokio::test]
     async fn aws_sts_mint_rejects_partial_source_credentials() {
         let state = MintRequest {
@@ -1371,6 +1384,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "aws-sts")]
     #[tokio::test]
     async fn aws_sts_mint_accepts_session_token_with_source_pair() {
         let mock_server = MockServer::start().await;
@@ -1425,6 +1439,7 @@ mod tests {
         assert_eq!(minted.access_token, "ASIAMOCKKEY");
     }
 
+    #[cfg(feature = "aws-sts")]
     #[tokio::test]
     async fn aws_sts_mint_rejects_session_token_without_source_pair() {
         let state = MintRequest {
