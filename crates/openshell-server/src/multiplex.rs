@@ -275,16 +275,21 @@ impl MultiplexService {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let operator = operator_principal(
-            self.state.config.mtls_auth.operator_enabled,
-            peer_identity.as_ref(),
-            certificate_sha256.as_ref(),
-        );
-        let forwarded_client_certs = self
-            .state
-            .forwarded_client_certs
-            .clone()
-            .filter(|certs| certs.trusts(Some(source)));
+        let operator = if self.state.config.mtls_auth.operator_enabled {
+            peer_identity
+                .as_ref()
+                .filter(|identity| {
+                    identity.provider == crate::auth::identity::IdentityProvider::Mtls
+                        && identity.roles.iter().any(|role| role == "operator")
+                })
+                .zip(certificate_sha256.clone())
+                .map(|(identity, certificate_sha256)| OperatorPrincipal {
+                    identity: identity.clone(),
+                    certificate_sha256,
+                })
+        } else {
+            None
+        };
         let openshell = OpenShellServer::new(OpenShellService::new(self.state.clone()))
             .max_decoding_message_size(MAX_GRPC_DECODE_SIZE);
         let openshell = GatewayInterceptorGrpcService::new(
@@ -339,10 +344,6 @@ impl MultiplexService {
         )
         .with_peer_certificate(certificate_sha256)
         .with_operator(operator)
-        .with_forwarded_client_certs(
-            forwarded_client_certs,
-            self.state.config.mtls_auth.operator_enabled,
-        )
         .with_connection_source(source)
         .with_logons(self.state.logons.clone());
         let grpc_service =
@@ -1181,10 +1182,6 @@ pub struct AuthGrpcRouter<S> {
     mtls_auth_enabled: bool,
     allow_unauthenticated_users: bool,
     operator: Option<OperatorPrincipal>,
-    /// Set when the connection comes from a trusted proxy, whose requests
-    /// carry their client's certificate in `x-forwarded-client-cert`.
-    forwarded_client_certs: Option<Arc<crate::forwarded_cert::ForwardedClientCerts>>,
-    operator_enabled: bool,
     connection_source: Option<ConnectionSource>,
     logons: audit::Logons,
 }
@@ -1216,8 +1213,6 @@ impl<S> AuthGrpcRouter<S> {
             mtls_auth_enabled,
             allow_unauthenticated_users,
             operator: None,
-            forwarded_client_certs: None,
-            operator_enabled: false,
             connection_source: None,
             logons: audit::Logons::default(),
         }
@@ -1225,16 +1220,6 @@ impl<S> AuthGrpcRouter<S> {
 
     fn with_operator(mut self, operator: Option<OperatorPrincipal>) -> Self {
         self.operator = operator;
-        self
-    }
-
-    fn with_forwarded_client_certs(
-        mut self,
-        certs: Option<Arc<crate::forwarded_cert::ForwardedClientCerts>>,
-        operator_enabled: bool,
-    ) -> Self {
-        self.forwarded_client_certs = certs;
-        self.operator_enabled = operator_enabled;
         self
     }
 
@@ -1291,48 +1276,19 @@ where
     fn call(&mut self, req: Request<B>) -> Self::Future {
         let chain = self.authenticator_chain.clone();
         let authz_policy = self.authz_policy.clone();
-        let mut peer_identity = self.peer_identity.clone();
+        let peer_identity = self.peer_identity.clone();
         let mtls_auth_enabled = self.mtls_auth_enabled;
         let allow_unauthenticated_users = self.allow_unauthenticated_users;
-        let mut operator = self.operator.clone();
+        let operator = self.operator.clone();
         let connection_source = self.connection_source;
         let logons = self.logons.clone();
-        let mut peer_certificate_sha256 = self.peer_certificate_sha256.clone();
-        let forwarded_client_certs = self.forwarded_client_certs.clone();
-        let operator_enabled = self.operator_enabled;
+        let peer_certificate_sha256 = self.peer_certificate_sha256.clone();
         let mut inner = self.inner.clone();
 
         Box::pin(async move {
             let mut req = req;
             if let Some(source) = connection_source {
                 req.extensions_mut().insert(source);
-            }
-            // Only a trusted proxy may vouch for a client certificate; from
-            // anyone else the header is dropped unread.
-            let forwarded = req.headers_mut().remove(crate::forwarded_cert::HEADER);
-            if let (Some(certs), Some(value)) = (&forwarded_client_certs, forwarded) {
-                let der = match certs.verify(&value) {
-                    Ok(der) => der,
-                    Err(reason) => {
-                        warn!(%reason, "Refused a forwarded client certificate");
-                        return Ok(status_response(tonic::Status::unauthenticated(
-                            "invalid forwarded client certificate",
-                        )));
-                    }
-                };
-                let identity = identity_from_certificate(&der);
-                let sha256 = match openshell_crypto::sha256(&der) {
-                    Ok(digest) => hex::encode(digest),
-                    Err(e) => {
-                        tracing::error!(error = %e, "Failed to fingerprint a forwarded client certificate");
-                        return Ok(status_response(tonic::Status::internal(
-                            "client certificate fingerprint failed",
-                        )));
-                    }
-                };
-                operator = operator_principal(operator_enabled, identity.as_ref(), Some(&sha256));
-                peer_identity = identity.filter(|_| mtls_auth_enabled);
-                peer_certificate_sha256 = Some(sha256);
             }
 
             let path = req.uri().path().to_string();
@@ -1657,17 +1613,14 @@ pub fn extract_peer_identity<S>(tls_stream: &tokio_rustls::server::TlsStream<S>)
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (_, server_conn) = tls_stream.get_ref();
-    let certs = server_conn.peer_certificates()?;
-    identity_from_certificate(certs.first()?.as_ref())
-}
-
-/// The mTLS identity of a verified leaf certificate: CN as subject, OUs as roles.
-pub fn identity_from_certificate(der: &[u8]) -> Option<Identity> {
     use crate::auth::identity::IdentityProvider;
     use x509_parser::prelude::*;
 
-    let (_, cert) = X509Certificate::from_der(der).ok()?;
+    let (_, server_conn) = tls_stream.get_ref();
+    let certs = server_conn.peer_certificates()?;
+    let first = certs.first()?;
+
+    let (_, cert) = X509Certificate::from_der(first.as_ref()).ok()?;
     let subject = cert.subject();
 
     let cn = subject
@@ -1704,27 +1657,6 @@ pub fn extract_peer_certificate_sha256<S>(
         return Ok(None);
     };
     openshell_crypto::sha256(certificate.as_ref()).map(|digest| Some(hex::encode(digest)))
-}
-
-/// A gateway-wide operator: a verified mTLS identity with OU=operator.
-fn operator_principal(
-    enabled: bool,
-    identity: Option<&Identity>,
-    certificate_sha256: Option<&String>,
-) -> Option<OperatorPrincipal> {
-    if !enabled {
-        return None;
-    }
-    identity
-        .filter(|identity| {
-            identity.provider == crate::auth::identity::IdentityProvider::Mtls
-                && identity.roles.iter().any(|role| role == "operator")
-        })
-        .zip(certificate_sha256)
-        .map(|(identity, certificate_sha256)| OperatorPrincipal {
-            identity: identity.clone(),
-            certificate_sha256: certificate_sha256.clone(),
-        })
 }
 
 /// Boxed body type for uniform handling.
@@ -4033,51 +3965,6 @@ mod tests {
                 seen.lock().unwrap().as_ref(),
                 Some(Principal::User(_))
             ));
-        }
-
-        #[tokio::test]
-        async fn a_trusted_proxy_forwards_a_verified_client_certificate_per_request() {
-            use crate::forwarded_cert::{ForwardedClientCerts, HEADER, testing};
-            let pki = testing::pki();
-            let certs = Arc::new(
-                ForwardedClientCerts::load(&["10.0.0.2".parse().unwrap()], pki.ca_path.path())
-                    .unwrap(),
-            );
-            let path = "/openshell.v1.OpenShell/ListSandboxes";
-            let forwarded = |pem: &str| {
-                let mut req = empty_request(path);
-                req.headers_mut().insert(HEADER, testing::header(pem));
-                req
-            };
-            let router = |trusted: bool| {
-                let (recorder, seen) = PrincipalRecorder::new();
-                let router =
-                    AuthGrpcRouter::with_peer_identity(recorder, None, None, None, true, false)
-                        .with_forwarded_client_certs(trusted.then(|| certs.clone()), true);
-                (router, seen)
-            };
-
-            // From the proxy, a certificate signed by the client CA authenticates
-            // its holder, as an operator here (OU=operator).
-            let (mut proxy, seen) = router(true);
-            let res = proxy.call(forwarded(&pki.trusted_leaf)).await.unwrap();
-            assert!(grpc_status(&res).is_none());
-            assert!(matches!(
-                seen.lock().unwrap().as_ref(),
-                Some(Principal::Operator(op)) if op.identity.subject == "alice"
-            ));
-
-            // One the client CA did not sign is refused, not ignored.
-            let (mut proxy, seen) = router(true);
-            let res = proxy.call(forwarded(&pki.foreign_leaf)).await.unwrap();
-            assert_eq!(grpc_status(&res).as_deref(), Some("16"));
-            assert!(seen.lock().unwrap().is_none());
-
-            // From any other peer the header is dropped unread.
-            let (mut direct, seen) = router(false);
-            let res = direct.call(forwarded(&pki.trusted_leaf)).await.unwrap();
-            assert_eq!(grpc_status(&res).as_deref(), Some("16"));
-            assert!(seen.lock().unwrap().is_none());
         }
 
         #[tokio::test]

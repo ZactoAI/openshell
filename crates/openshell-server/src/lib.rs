@@ -24,7 +24,6 @@ mod config_update_operation;
 mod credential_store;
 mod credentials;
 mod defaults;
-mod forwarded_cert;
 mod gateway_listener;
 mod gateway_members;
 mod gateway_metrics;
@@ -328,8 +327,6 @@ pub(crate) struct ServerStartupConfig {
 /// Server state shared across handlers.
 #[derive(Debug)]
 pub struct ServerState {
-    /// Client certificates that trusted proxies forward; `None` without such proxies.
-    pub(crate) forwarded_client_certs: Option<Arc<forwarded_cert::ForwardedClientCerts>>,
     pub(crate) discovery: grpc::service_discovery::DiscoveryState,
     /// Process-local bound on active discovery streams.
     pub(crate) discovery_watches: Arc<tokio::sync::Semaphore>,
@@ -685,7 +682,6 @@ impl ServerState {
             gateway_ring: Arc::new(std::sync::RwLock::new(gateway_ring::GatewayRing::default())),
             gateway_peers: Arc::new(std::sync::RwLock::new(HashMap::new())),
             supervisor_spread: Arc::default(),
-            forwarded_client_certs: None,
             discovery: grpc::service_discovery::DiscoveryState::default(),
             discovery_watches: Arc::new(tokio::sync::Semaphore::new(32)),
             extension_mint_limiter: auth::extension_mint_limit::ExtensionMintLimiter::default(),
@@ -986,12 +982,6 @@ pub(crate) async fn run_server(
     state.provider_profile_sources = provider_profile_sources;
     state.extension_jwt_issuer = extension_jwt_issuer.clone();
     state.sandbox_session_jwt_authority = sandbox_session_jwt_authority;
-    if let Some(ca) = &config.mtls_auth.forwarded_client_ca {
-        state.forwarded_client_certs = Some(Arc::new(forwarded_cert::ForwardedClientCerts::load(
-            &config.mtls_auth.trusted_proxies,
-            ca,
-        )?));
-    }
     if let Some(issuer) = extension_jwt_issuer {
         spawn_gateway_extension_token_refresh(issuer, gateway_extension_credentials);
     }
